@@ -1,0 +1,62 @@
+name: Build RAM Booster APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build.yml', 'ram-booster.patch']
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      LUDASHI_STORE_PASSWORD: rambooster
+      LUDASHI_KEYSTORE_PATH: ${{ github.workspace }}/key.p12
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Create signing key (first run only)
+        run: |
+          if [ ! -f key.p12 ]; then
+            keytool -genkeypair -keystore key.p12 -storetype PKCS12 \
+              -storepass "$LUDASHI_STORE_PASSWORD" -alias upstream \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname CN=personal
+            git add key.p12
+            git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -m "signing key"
+            git push
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: StevenMXZ/Winlator-Ludashi
+          ref: v5-0-h
+          path: src
+          submodules: recursive
+      - name: Apply patch
+        run: git -C src apply ../ram-booster.patch
+      - name: Native tools
+        working-directory: src
+        run: bash .github/scripts/prepare-native-tools.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Steam launcher
+        working-directory: src
+        run: bash .github/scripts/prepare-steam-launcher.sh
+      - name: Build APK
+        working-directory: src
+        run: >-
+          bash gradlew assembleRelease --no-daemon --max-workers=2
+          -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m"
+          -Pkotlin.compiler.execution.strategy=in-process
+          --no-configuration-cache --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-Ludashi-RamBooster
+          path: src/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error

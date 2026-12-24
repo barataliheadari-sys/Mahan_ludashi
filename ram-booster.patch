@@ -1,0 +1,158 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 879df11..2987299 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -245,6 +245,8 @@ android {
+ 
+ dependencies {
+     implementation 'com.jakewharton.timber:timber:5.0.1'
++    implementation 'dev.rikka.shizuku:api:13.1.5'
++    implementation 'dev.rikka.shizuku:provider:13.1.5'
+     testImplementation 'junit:junit:4.13.2'
+     testImplementation 'org.robolectric:robolectric:4.14.1'
+     testImplementation 'org.conscrypt:conscrypt-openjdk-uber:2.5.2'
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 476280e..6582fef 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -43,6 +43,13 @@
+         android:supportsRtl="true"
+         tools:ignore="DataExtractionRules,GoogleAppIndexingWarning">
+ 
++        <provider
++            android:name="rikka.shizuku.ShizukuProvider"
++            android:authorities="${applicationId}.shizuku"
++            android:exported="true"
++            android:multiprocess="false"
++            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
++
+         <activity android:name=".steam.SteamFriendsActivity" android:screenOrientation="sensor" android:exported="false" android:theme="@style/AppThemeFullscreen" android:configChanges="orientation|screenSize|keyboardHidden" />
+         <activity android:name=".steam.StoreSettingsActivity" android:screenOrientation="sensor" android:theme="@style/AppThemeFullscreen" android:windowSoftInputMode="adjustResize" android:exported="false" />
+         <activity android:name=".steam.SteamActivity" android:screenOrientation="sensor" android:theme="@style/AppThemeFullscreen" android:windowSoftInputMode="adjustResize" android:exported="false" />
+diff --git a/app/src/main/java/com/winlator/cmod/SettingsFragment.java b/app/src/main/java/com/winlator/cmod/SettingsFragment.java
+index 4af0d2b..ad393f9 100644
+--- a/app/src/main/java/com/winlator/cmod/SettingsFragment.java
++++ b/app/src/main/java/com/winlator/cmod/SettingsFragment.java
+@@ -335,6 +335,12 @@ public class SettingsFragment extends Fragment {
+         final CheckBox cbRemoveLoadingBarWhenBootingGames = view.findViewById(R.id.CBRemoveLoadingBarWhenBootingGames);
+         cbRemoveLoadingBarWhenBootingGames.setChecked(preferences.getBoolean("remove_loading_bar_when_booting_games", false));
+ 
++        final CheckBox cbRamBooster = view.findViewById(R.id.CBRamBooster);
++        cbRamBooster.setChecked(preferences.getBoolean("ram_booster", false));
++        cbRamBooster.setOnCheckedChangeListener((button, checked) -> {
++            if (checked) com.winlator.cmod.core.RamBooster.requestAccess(button.getContext());
++        });
++
+         final EditText etDownloadableContentsURL = view.findViewById(R.id.ETDownloadableContentsURL);
+         etDownloadableContentsURL.setText(preferences.getString("downloadable_contents_url", ContentsManager.REMOTE_PROFILES));
+ 
+@@ -344,6 +350,7 @@ public class SettingsFragment extends Fragment {
+ 
+         view.findViewById(R.id.BTConfirm).setOnClickListener((v) -> {
+             SharedPreferences.Editor editor = preferences.edit();
++            editor.putBoolean("ram_booster", cbRamBooster.isChecked());
+ 
+             // Save Dark Mode setting
+             editor.putBoolean("dark_mode", cbDarkMode.isChecked());
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 98a4114..2b1e598 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -575,6 +575,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         boolean removeLoadingBarWhenBootingGames = PreferenceManager.getDefaultSharedPreferences(this)
+                 .getBoolean("remove_loading_bar_when_booting_games", false);
+         if (!removeLoadingBarWhenBootingGames) preloaderDialog.show(R.string.starting_up);
++        com.winlator.cmod.core.RamBooster.boostIfEnabled(this);
+ 
+         inputControlsManager = new InputControlsManager(this);
+         boolean useDisplayX = isDisplayXEnabled();
+diff --git a/app/src/main/java/com/winlator/cmod/core/RamBooster.java b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
+new file mode 100644
+index 0000000..c4bb42d
+--- /dev/null
++++ b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
+@@ -0,0 +1,66 @@
++package com.winlator.cmod.core;
++
++import android.app.ActivityManager;
++import android.content.Context;
++import android.content.pm.PackageManager;
++import android.os.Handler;
++import android.os.Looper;
++import android.widget.Toast;
++
++import androidx.preference.PreferenceManager;
++
++import java.lang.reflect.Method;
++
++import rikka.shizuku.Shizuku;
++
++/** Closes cached background apps through Shizuku when a game starts. */
++public final class RamBooster {
++    public static final String PREF = "ram_booster";
++
++    public static void requestAccess(Context context) {
++        if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
++            toast(context, "Start Shizuku first");
++        } else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
++            Shizuku.requestPermission(7001);
++        }
++    }
++
++    public static void boostIfEnabled(Context context) {
++        Context app = context.getApplicationContext();
++        if (!PreferenceManager.getDefaultSharedPreferences(app).getBoolean(PREF, false)) return;
++        new Thread(() -> {
++            try {
++                // On a cold start the Shizuku binder can arrive a moment late.
++                for (int i = 0; i < 30 && !Shizuku.pingBinder(); i++) Thread.sleep(100);
++                if (!Shizuku.pingBinder() || Shizuku.isPreV11()
++                        || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
++                    toast(app, "RAM Booster: Shizuku is not running or not allowed");
++                    return;
++                }
++                long before = availableMb(app);
++                Method newProcess = Shizuku.class.getDeclaredMethod(
++                        "newProcess", String[].class, String[].class, String.class);
++                newProcess.setAccessible(true);
++                Process process = (Process) newProcess.invoke(
++                        null, new String[]{"am", "kill-all"}, null, null);
++                int exit = process.waitFor();
++                if (exit != 0) throw new IllegalStateException("exit code " + exit);
++                Thread.sleep(1000);
++                toast(app, "RAM Booster: +" + Math.max(0, availableMb(app) - before) + " MB");
++            } catch (Exception e) {
++                toast(app, "RAM Booster failed: " + e.getMessage());
++            }
++        }, "ram-booster").start();
++    }
++
++    private static long availableMb(Context context) {
++        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
++        ((ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(info);
++        return info.availMem / (1024 * 1024);
++    }
++
++    private static void toast(Context context, String text) {
++        new Handler(Looper.getMainLooper()).post(
++                () -> Toast.makeText(context.getApplicationContext(), text, Toast.LENGTH_LONG).show());
++    }
++}
+diff --git a/app/src/main/res/layout/settings_fragment.xml b/app/src/main/res/layout/settings_fragment.xml
+index 556f24d..7f1d24c 100644
+--- a/app/src/main/res/layout/settings_fragment.xml
++++ b/app/src/main/res/layout/settings_fragment.xml
+@@ -542,6 +542,13 @@
+                             android:layout_gravity="left|center"
+                             android:text="@string/remove_loading_bar_when_booting_games" />
+ 
++                        <CheckBox
++                            android:id="@+id/CBRamBooster"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:layout_gravity="left|center"
++                            android:text="RAM Booster (Shizuku)" />
++
+                         <View style="@style/FieldSeparator" />
+ 
+                         <TextView
