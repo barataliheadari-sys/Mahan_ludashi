@@ -30,7 +30,7 @@ index 476280e..6582fef 100644
          <activity android:name=".steam.StoreSettingsActivity" android:screenOrientation="sensor" android:theme="@style/AppThemeFullscreen" android:windowSoftInputMode="adjustResize" android:exported="false" />
          <activity android:name=".steam.SteamActivity" android:screenOrientation="sensor" android:theme="@style/AppThemeFullscreen" android:windowSoftInputMode="adjustResize" android:exported="false" />
 diff --git a/app/src/main/java/com/winlator/cmod/SettingsFragment.java b/app/src/main/java/com/winlator/cmod/SettingsFragment.java
-index 4af0d2b..ad393f9 100644
+index 4af0d2b..d247861 100644
 --- a/app/src/main/java/com/winlator/cmod/SettingsFragment.java
 +++ b/app/src/main/java/com/winlator/cmod/SettingsFragment.java
 @@ -335,6 +335,12 @@ public class SettingsFragment extends Fragment {
@@ -54,6 +54,26 @@ index 4af0d2b..ad393f9 100644
  
              // Save Dark Mode setting
              editor.putBoolean("dark_mode", cbDarkMode.isChecked());
+@@ -456,7 +463,8 @@ public class SettingsFragment extends Fragment {
+                 preferences.getBoolean("enable_winlator_logs", false),
+                 preferences.getBoolean("enable_box64_logs", false),
+                 preferences.getString("downloadable_contents_url", ContentsManager.REMOTE_PROFILES),
+-                wineDebugOptions
++                wineDebugOptions,
++                preferences.getBoolean("ram_booster", false)
+         );
+     }
+ 
+@@ -552,6 +560,9 @@ public class SettingsFragment extends Fragment {
+             public void onBooleanChanged(@NonNull String key, boolean value) {
+                 SharedPreferences.Editor editor = preferences.edit().putBoolean(key, value);
+                 editor.apply();
++                if ("ram_booster".equals(key) && value) {
++                    com.winlator.cmod.core.RamBooster.requestAccess(requireContext());
++                }
+                 if ("enable_file_provider".equals(key)) {
+                     AppUtils.showToast(requireContext(), R.string.take_effect_next_startup);
+                 }
 diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
 index 98a4114..2b1e598 100644
 --- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
@@ -68,10 +88,10 @@ index 98a4114..2b1e598 100644
          boolean useDisplayX = isDisplayXEnabled();
 diff --git a/app/src/main/java/com/winlator/cmod/core/RamBooster.java b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
 new file mode 100644
-index 0000000..c4bb42d
+index 0000000..4db47e4
 --- /dev/null
 +++ b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,70 @@
 +package com.winlator.cmod.core;
 +
 +import android.app.ActivityManager;
@@ -106,9 +126,13 @@ index 0000000..c4bb42d
 +            try {
 +                // On a cold start the Shizuku binder can arrive a moment late.
 +                for (int i = 0; i < 30 && !Shizuku.pingBinder(); i++) Thread.sleep(100);
-+                if (!Shizuku.pingBinder() || Shizuku.isPreV11()
-+                        || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-+                    toast(app, "RAM Booster: Shizuku is not running or not allowed");
++                if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
++                    toast(app, "RAM Booster: start Shizuku first");
++                    return;
++                }
++                if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
++                    Shizuku.requestPermission(7001);
++                    toast(app, "RAM Booster: allow access, then start the game again");
 +                    return;
 +                }
 +                long before = availableMb(app);
@@ -138,6 +162,29 @@ index 0000000..c4bb42d
 +                () -> Toast.makeText(context.getApplicationContext(), text, Toast.LENGTH_LONG).show());
 +    }
 +}
+diff --git a/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt b/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt
+index 31419c2..231c176 100644
+--- a/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt
+@@ -115,7 +115,8 @@ data class SettingsModel(
+     val winlatorLogs: Boolean,
+     val box64Logs: Boolean,
+     val contentsUrl: String,
+-    val wineDebugOptions: List<String>
++    val wineDebugOptions: List<String>,
++    val ramBooster: Boolean
+ )
+ 
+ @Stable
+@@ -300,6 +301,8 @@ private fun SettingsScreen(model: SettingsModel, callbacks: SettingsCallbacks) {
+                     ToggleRow(stringResource(R.string.high_refresh_rate), model.highRefreshRate) { callbacks.onBooleanChanged("high_refresh_rate_mode", it) }
+                     GroupDivider()
+                     ToggleRow(stringResource(R.string.remove_loading_bar_when_booting_games), model.removeLoadingBar) { callbacks.onBooleanChanged("remove_loading_bar_when_booting_games", it) }
++                    GroupDivider()
++                    ToggleRow("RAM Booster (Shizuku)", model.ramBooster) { callbacks.onBooleanChanged("ram_booster", it) }
+                 }
+             }
+             item("contents-url") { EditableValueCard(uiStr(R.string.ui_downloadable_contents_url), model.contentsUrl, callbacks::onContentsUrlChanged) }
 diff --git a/app/src/main/res/layout/settings_fragment.xml b/app/src/main/res/layout/settings_fragment.xml
 index 556f24d..7f1d24c 100644
 --- a/app/src/main/res/layout/settings_fragment.xml
