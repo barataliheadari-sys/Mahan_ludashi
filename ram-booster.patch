@@ -75,41 +75,89 @@ index 4af0d2b..d247861 100644
                      AppUtils.showToast(requireContext(), R.string.take_effect_next_startup);
                  }
 diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
-index 98a4114..2b1e598 100644
+index 98a4114..297384b 100644
 --- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
 +++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
-@@ -575,6 +575,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
-         boolean removeLoadingBarWhenBootingGames = PreferenceManager.getDefaultSharedPreferences(this)
-                 .getBoolean("remove_loading_bar_when_booting_games", false);
-         if (!removeLoadingBarWhenBootingGames) preloaderDialog.show(R.string.starting_up);
-+        com.winlator.cmod.core.RamBooster.boostIfEnabled(this);
+@@ -170,6 +170,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     private Runnable editInputControlsCallback;
+     private Shortcut shortcut;
+     private String graphicsDriver = Container.DEFAULT_GRAPHICS_DRIVER;
++    private final com.winlator.cmod.core.RamBooster ramBooster = new com.winlator.cmod.core.RamBooster();
+     private HashMap<String, String> graphicsDriverConfig;
+     private String audioDriver = Container.DEFAULT_AUDIO_DRIVER;
+     private String emulator = Container.DEFAULT_EMULATOR;
+@@ -849,6 +850,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     @Override
+     public void onResume() {
+         super.onResume();
++        ramBooster.start(this);
  
-         inputControlsManager = new InputControlsManager(this);
-         boolean useDisplayX = isDisplayXEnabled();
+         if (!isInPictureInPictureMode()) {
+             ProcessHelper.resumeAllWineProcesses();
+@@ -862,6 +864,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     public void onPause() {
++        ramBooster.stop();
+         if (taskManagerSidebar != null) taskManagerSidebar.stop();
+         super.onPause();
+ 
 diff --git a/app/src/main/java/com/winlator/cmod/core/RamBooster.java b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
 new file mode 100644
-index 0000000..4db47e4
+index 0000000..68289fd
 --- /dev/null
 +++ b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,183 @@
 +package com.winlator.cmod.core;
 +
 +import android.app.ActivityManager;
++import android.app.AlarmManager;
++import android.app.WallpaperInfo;
++import android.app.WallpaperManager;
++import android.content.ContentResolver;
 +import android.content.Context;
++import android.content.Intent;
 +import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
 +import android.os.Handler;
 +import android.os.Looper;
++import android.provider.Settings;
++import android.provider.Telephony;
 +import android.widget.Toast;
 +
 +import androidx.preference.PreferenceManager;
 +
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
 +import java.lang.reflect.Method;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
 +
 +import rikka.shizuku.Shizuku;
 +
-+/** Closes cached background apps through Shizuku when a game starts. */
++/** While a game is on screen, closes non-essential apps through Shizuku every 2 minutes. */
 +public final class RamBooster {
 +    public static final String PREF = "ram_booster";
++
++    /** Preinstalled apps that are safe to stop while a game runs. Play services stays. */
++    private static final String[] SYSTEM_EXTRAS = {
++            "com.google.android.googlequicksearchbox", "com.google.android.youtube",
++            "com.google.android.apps.youtube.music", "com.android.vending", "com.android.chrome",
++            "com.google.android.gm", "com.google.android.apps.maps",
++            "com.google.android.apps.photos", "com.google.android.apps.docs",
++            "com.google.android.apps.tachyon", "com.google.android.videos",
++            "com.mi.globalbrowser", "com.miui.videoplayer", "com.miui.player",
++            "com.xiaomi.mipicks", "com.miui.analytics", "com.miui.msa.global"};
++
++    private volatile ScheduledExecutorService timer;
++    private boolean askedPermission, okShown, errorShown;
++
++    public static boolean isEnabled(Context context) {
++        return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(PREF, false);
++    }
 +
 +    public static void requestAccess(Context context) {
 +        if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
@@ -119,36 +167,117 @@ index 0000000..4db47e4
 +        }
 +    }
 +
-+    public static void boostIfEnabled(Context context) {
++    public void start(Context context) {
++        stop();
++        if (!isEnabled(context)) return;
 +        Context app = context.getApplicationContext();
-+        if (!PreferenceManager.getDefaultSharedPreferences(app).getBoolean(PREF, false)) return;
-+        new Thread(() -> {
-+            try {
-+                // On a cold start the Shizuku binder can arrive a moment late.
-+                for (int i = 0; i < 30 && !Shizuku.pingBinder(); i++) Thread.sleep(100);
-+                if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
-+                    toast(app, "RAM Booster: start Shizuku first");
-+                    return;
-+                }
-+                if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-+                    Shizuku.requestPermission(7001);
-+                    toast(app, "RAM Booster: allow access, then start the game again");
-+                    return;
-+                }
-+                long before = availableMb(app);
-+                Method newProcess = Shizuku.class.getDeclaredMethod(
-+                        "newProcess", String[].class, String[].class, String.class);
-+                newProcess.setAccessible(true);
-+                Process process = (Process) newProcess.invoke(
-+                        null, new String[]{"am", "kill-all"}, null, null);
-+                int exit = process.waitFor();
-+                if (exit != 0) throw new IllegalStateException("exit code " + exit);
-+                Thread.sleep(1000);
-+                toast(app, "RAM Booster: +" + Math.max(0, availableMb(app) - before) + " MB");
-+            } catch (Exception e) {
-+                toast(app, "RAM Booster failed: " + e.getMessage());
++        timer = Executors.newSingleThreadScheduledExecutor();
++        timer.scheduleWithFixedDelay(() -> boost(app), 3, 120, TimeUnit.SECONDS);
++    }
++
++    public void stop() {
++        // shutdown() lets a running pass finish and cancels the later ones.
++        if (timer != null) timer.shutdown();
++        timer = null;
++    }
++
++    private void boost(Context app) {
++        try {
++            if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
++                report(app, "RAM Booster: start Shizuku first", false);
++                return;
 +            }
-+        }, "ram-booster").start();
++            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
++                if (!askedPermission) {
++                    askedPermission = true;
++                    Shizuku.requestPermission(7001);
++                }
++                return;
++            }
++            long before = availableMb(app);
++            StringBuilder command = new StringBuilder();
++            for (String name : closableApps(app)) {
++                command.append("am force-stop ").append(name).append(';');
++            }
++            if (timer == null) return; // the user left the game meanwhile
++            run(command.append("am kill-all").toString());
++            Thread.sleep(1000);
++            report(app, "RAM Booster: +" + Math.max(0, availableMb(app) - before) + " MB", true);
++        } catch (Exception e) {
++            report(app, "RAM Booster failed: " + e.getMessage(), false);
++        }
++    }
++
++    /** Running third-party apps and SYSTEM_EXTRAS, minus the ones the phone or the game session needs. */
++    private static Set<String> closableApps(Context app) throws Exception {
++        Set<String> running = new HashSet<>();
++        for (String line : run("ps -A -w -o NAME").split("\n")) {
++            running.add(line.trim().split(":")[0]);
++        }
++        Set<String> result = new HashSet<>();
++        for (String line : run("pm list packages -3").split("\n")) {
++            String name = line.replace("package:", "").trim();
++            if (running.contains(name)) result.add(name);
++        }
++
++        for (String name : SYSTEM_EXTRAS) {
++            if (running.contains(name)) result.add(name);
++        }
++
++        result.remove(app.getPackageName());
++        result.remove("moe.shizuku.privileged.api");
++
++        ContentResolver resolver = app.getContentResolver();
++        String[] keys = {Settings.Secure.DEFAULT_INPUT_METHOD,
++                "enabled_accessibility_services", "enabled_notification_listeners"};
++        for (String key : keys) {
++            String value = Settings.Secure.getString(resolver, key);
++            if (value == null) continue;
++            for (String component : value.split(":")) result.remove(component.split("/")[0]);
++        }
++
++        PackageManager pm = app.getPackageManager();
++        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
++        for (ResolveInfo info : pm.queryIntentActivities(home, 0)) {
++            result.remove(info.activityInfo.packageName);
++        }
++
++        WallpaperInfo wallpaper = WallpaperManager.getInstance(app).getWallpaperInfo();
++        if (wallpaper != null) result.remove(wallpaper.getPackageName());
++        result.remove(Telephony.Sms.getDefaultSmsPackage(app));
++
++        // Force-stopping the alarm app would cancel the user's next alarm.
++        AlarmManager.AlarmClockInfo alarm =
++                ((AlarmManager) app.getSystemService(Context.ALARM_SERVICE)).getNextAlarmClock();
++        if (alarm != null && alarm.getShowIntent() != null) {
++            result.remove(alarm.getShowIntent().getCreatorPackage());
++        }
++        return result;
++    }
++
++    private static String run(String command) throws Exception {
++        Method newProcess = Shizuku.class.getDeclaredMethod(
++                "newProcess", String[].class, String[].class, String.class);
++        newProcess.setAccessible(true);
++        Process process = (Process) newProcess.invoke(
++                null, new String[]{"sh", "-c", command}, null, null);
++        StringBuilder output = new StringBuilder();
++        try (BufferedReader reader =
++                     new BufferedReader(new InputStreamReader(process.getInputStream()))) {
++            for (String line; (line = reader.readLine()) != null; ) {
++                output.append(line).append('\n');
++            }
++        }
++        process.waitFor();
++        return output.toString();
++    }
++
++    /** Shows the first result and the first problem only, so the game is not interrupted. */
++    private void report(Context app, String text, boolean ok) {
++        if (ok ? okShown : errorShown) return;
++        if (ok) okShown = true;
++        else errorShown = true;
++        toast(app, text);
 +    }
 +
 +    private static long availableMb(Context context) {
