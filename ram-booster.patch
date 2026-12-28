@@ -104,10 +104,10 @@ index 98a4114..297384b 100644
  
 diff --git a/app/src/main/java/com/winlator/cmod/core/RamBooster.java b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
 new file mode 100644
-index 0000000..68289fd
+index 0000000..b468b62
 --- /dev/null
 +++ b/app/src/main/java/com/winlator/cmod/core/RamBooster.java
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,204 @@
 +package com.winlator.cmod.core;
 +
 +import android.app.ActivityManager;
@@ -138,9 +138,14 @@ index 0000000..68289fd
 +
 +import rikka.shizuku.Shizuku;
 +
-+/** While a game is on screen, closes non-essential apps through Shizuku every 2 minutes. */
++/**
++ * While a game is on screen, checks free RAM every 30 seconds through Shizuku.
++ * Background apps are closed only when free RAM drops below LOW_RAM_PERCENT of the phone's RAM.
++ */
 +public final class RamBooster {
 +    public static final String PREF = "ram_booster";
++    private static final int INTERVAL_SECONDS = 30;
++    private static final int LOW_RAM_PERCENT = 30;
 +
 +    /** Preinstalled apps that are safe to stop while a game runs. Play services stays. */
 +    private static final String[] SYSTEM_EXTRAS = {
@@ -153,7 +158,7 @@ index 0000000..68289fd
 +            "com.xiaomi.mipicks", "com.miui.analytics", "com.miui.msa.global"};
 +
 +    private volatile ScheduledExecutorService timer;
-+    private boolean askedPermission, okShown, errorShown;
++    private boolean askedPermission;
 +
 +    public static boolean isEnabled(Context context) {
 +        return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(PREF, false);
@@ -171,20 +176,27 @@ index 0000000..68289fd
 +        stop();
 +        if (!isEnabled(context)) return;
 +        Context app = context.getApplicationContext();
-+        timer = Executors.newSingleThreadScheduledExecutor();
-+        timer.scheduleWithFixedDelay(() -> boost(app), 3, 120, TimeUnit.SECONDS);
++        // Background priority keeps these checks off the cores the game is using.
++        ScheduledExecutorService service = Executors.newSingleThreadScheduledExecutor(task ->
++                new Thread(() -> {
++                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
++                    task.run();
++                }, "ram-booster"));
++        timer = service;
++        service.scheduleWithFixedDelay(() -> boost(app), 3, INTERVAL_SECONDS, TimeUnit.SECONDS);
 +    }
 +
 +    public void stop() {
 +        // shutdown() lets a running pass finish and cancels the later ones.
-+        if (timer != null) timer.shutdown();
++        ScheduledExecutorService service = timer;
 +        timer = null;
++        if (service != null) service.shutdown();
 +    }
 +
 +    private void boost(Context app) {
 +        try {
 +            if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
-+                report(app, "RAM Booster: start Shizuku first", false);
++                toast(app, "RAM Booster: start Shizuku first");
 +                return;
 +            }
 +            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
@@ -192,34 +204,43 @@ index 0000000..68289fd
 +                    askedPermission = true;
 +                    Shizuku.requestPermission(7001);
 +                }
++                toast(app, "RAM Booster: allow Shizuku access");
 +                return;
 +            }
 +            long before = availableMb(app);
-+            StringBuilder command = new StringBuilder();
-+            for (String name : closableApps(app)) {
-+                command.append("am force-stop ").append(name).append(';');
++            if (before * 100 >= totalMb(app) * LOW_RAM_PERCENT) {
++                toast(app, "RAM Booster: OK, " + before + " MB free, next in " + INTERVAL_SECONDS + "s");
++                return;
 +            }
++            Set<String> closable = closableApps(app);
 +            if (timer == null) return; // the user left the game meanwhile
-+            run(command.append("am kill-all").toString());
++            if (!closable.isEmpty()) {
++                StringBuilder command = new StringBuilder();
++                for (String name : closable) command.append("am force-stop ").append(name).append(';');
++                run(command.toString());
++            }
 +            Thread.sleep(1000);
-+            report(app, "RAM Booster: +" + Math.max(0, availableMb(app) - before) + " MB", true);
++            long after = availableMb(app);
++            toast(app, "RAM Booster: closed " + closable.size() + " apps, +"
++                    + Math.max(0, after - before) + " MB freed, " + after + " MB free, next in "
++                    + INTERVAL_SECONDS + "s");
 +        } catch (Exception e) {
-+            report(app, "RAM Booster failed: " + e.getMessage(), false);
++            toast(app, "RAM Booster failed: " + e.getMessage());
 +        }
 +    }
 +
 +    /** Running third-party apps and SYSTEM_EXTRAS, minus the ones the phone or the game session needs. */
 +    private static Set<String> closableApps(Context app) throws Exception {
 +        Set<String> running = new HashSet<>();
-+        for (String line : run("ps -A -w -o NAME").split("\n")) {
-+            running.add(line.trim().split(":")[0]);
++        for (String line : run("ps -A -w").split("\n")) {
++            String[] columns = line.trim().split("\\s+");
++            running.add(columns[columns.length - 1].split(":")[0]);
 +        }
 +        Set<String> result = new HashSet<>();
 +        for (String line : run("pm list packages -3").split("\n")) {
 +            String name = line.replace("package:", "").trim();
 +            if (running.contains(name)) result.add(name);
 +        }
-+
 +        for (String name : SYSTEM_EXTRAS) {
 +            if (running.contains(name)) result.add(name);
 +        }
@@ -259,7 +280,7 @@ index 0000000..68289fd
 +        Method newProcess = Shizuku.class.getDeclaredMethod(
 +                "newProcess", String[].class, String[].class, String.class);
 +        newProcess.setAccessible(true);
-+        Process process = (Process) newProcess.invoke(
++        java.lang.Process process = (java.lang.Process) newProcess.invoke(
 +                null, new String[]{"sh", "-c", command}, null, null);
 +        StringBuilder output = new StringBuilder();
 +        try (BufferedReader reader =
@@ -272,18 +293,18 @@ index 0000000..68289fd
 +        return output.toString();
 +    }
 +
-+    /** Shows the first result and the first problem only, so the game is not interrupted. */
-+    private void report(Context app, String text, boolean ok) {
-+        if (ok ? okShown : errorShown) return;
-+        if (ok) okShown = true;
-+        else errorShown = true;
-+        toast(app, text);
++    private static long availableMb(Context context) {
++        return memoryInfo(context).availMem / (1024 * 1024);
 +    }
 +
-+    private static long availableMb(Context context) {
++    private static long totalMb(Context context) {
++        return memoryInfo(context).totalMem / (1024 * 1024);
++    }
++
++    private static ActivityManager.MemoryInfo memoryInfo(Context context) {
 +        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
 +        ((ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(info);
-+        return info.availMem / (1024 * 1024);
++        return info;
 +    }
 +
 +    private static void toast(Context context, String text) {
